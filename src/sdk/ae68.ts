@@ -123,6 +123,9 @@ type KeyboardSdk = {
   getLightingArea: () => Promise<unknown>;
   getDoubleLighting: () => Promise<unknown>;
   getSpecialLighting: () => Promise<unknown>;
+  getKeyLayoutStyle: (params: { row: number }) => Promise<{
+    keyLayoutStyle: Array<{ row: number; col: number; ratio: number; type: string }>;
+  }>;
   getLightingBase: (params: LightingWriteParams, lamp?: 'SingleLighting' | 'DoubleLighting') => Promise<unknown>;
   getLightingPalette: (params: LightingWriteParams) => Promise<unknown>;
   setLightingBase: (params: LightingWriteParams, lamp?: 'SingleLighting' | 'DoubleLighting') => Promise<unknown>;
@@ -168,6 +171,15 @@ export type DirectDrivePixel = {
   G: number;
   B: number;
   isCustom?: boolean;
+};
+
+export type KeyLayoutStyleItem = {
+  matrixRow: number;
+  matrixCol: number;
+  row: number;
+  col: number;
+  ratio: number;
+  type: string;
 };
 
 export type LightingDirectDriveParams = {
@@ -270,6 +282,16 @@ export class Ae68StudioClient {
       doubleLighting: doubleLighting.status === 'fulfilled' ? doubleLighting.value : null,
       specialLighting: specialLighting.status === 'fulfilled' ? specialLighting.value : null,
     }));
+  }
+
+  async getKeyLayoutStyles(rows = 6) {
+    const sdk = await this.ensureSdk();
+    const styles: KeyLayoutStyleItem[] = [];
+    for (let row = 0; row < rows; row += 1) {
+      const result = await sdk.getKeyLayoutStyle({ row });
+      styles.push(...(result.keyLayoutStyle ?? []).map((style, matrixCol) => ({ ...style, matrixRow: row, matrixCol })));
+    }
+    return styles;
   }
 
   async readLighting(area: LightingWriteParams['area'], lamp: LightingWriteParams['lamp'] = 'SingleLighting') {

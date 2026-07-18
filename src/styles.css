@@ -538,6 +538,31 @@ button {
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.08);
 }
 
+.music-color-picker {
+  display: inline-grid;
+  grid-template-columns: auto 44px auto;
+  align-items: center;
+  gap: 12px;
+  margin-top: 20px;
+  color: #252b36;
+  font-weight: 700;
+}
+
+.music-color-picker input {
+  width: 44px;
+  height: 34px;
+  padding: 2px;
+  border: 1px solid #cfd5df;
+  border-radius: 6px;
+  background: #ffffff;
+  cursor: pointer;
+}
+
+.music-color-picker code {
+  color: #606b7a;
+  font-size: 0.9rem;
+}
+
 .audio-controls {
   display: grid;
   grid-template-columns: repeat(5, minmax(150px, 1fr));

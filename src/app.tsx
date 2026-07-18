@@ -9,6 +9,7 @@ import {
   rgbToHex,
   type DeviceSummary,
   type DirectDrivePixel,
+  type KeyLayoutStyleItem,
   type LightingReadDiagnostic,
 } from './sdk/ae68';
 import { XS_BUILTIN_EFFECTS, XS_MUSIC_SCENES } from './xsEngineCatalog';
@@ -16,7 +17,7 @@ import { buildXsEngineFrame, XS_ENGINE_SCRIPT_BY_EFFECT } from './xsEngineEffect
 
 type ConnectionStatus = 'idle' | 'searching' | 'connected' | 'error';
 type AppView = 'custom' | 'sync' | 'music' | 'game' | 'builtin' | 'device' | 'settings';
-type AudioSource = 'mic' | 'file';
+type AudioSource = 'mic' | 'system' | 'file';
 
 type LightingState = {
   area: (typeof LIGHT_AREAS)[number]['value'];
@@ -124,6 +125,42 @@ const PROFILE_STORAGE_KEY = 'ae68-light-studio.profiles';
 const DIRECT_ROWS = 6;
 const DIRECT_COLS = 21;
 const sampledPaletteCache = new Map<string, string[]>();
+
+type LightingCoordinate = {
+  x: number;
+  y: number;
+};
+
+type LightingCoordinateMap = Map<string, LightingCoordinate>;
+
+function buildFirmwareCoordinateMap(styles: KeyLayoutStyleItem[]) {
+  const occupiedCoordinates = new Set<string>();
+  const keys = styles.filter((style) => {
+    if (style.type !== 'key') return false;
+    const coordinate = `${style.row}:${style.col}`;
+    if (occupiedCoordinates.has(coordinate)) return false;
+    occupiedCoordinates.add(coordinate);
+    return true;
+  });
+  if (!keys.length) {
+    return new Map<string, LightingCoordinate>();
+  }
+  const minRow = Math.min(...keys.map((key) => key.row));
+  const maxRow = Math.max(...keys.map((key) => key.row));
+  const minCol = Math.min(...keys.map((key) => key.col));
+  const maxCol = Math.max(...keys.map((key) => key.col));
+  const width = Math.max(maxRow - minRow, 1);
+  const height = Math.max(maxCol - minCol, 1);
+  return new Map(keys.map((key) => [
+    `${key.matrixRow}:${key.matrixCol}`,
+    {
+      // AE68 firmware names the physical horizontal axis `row` and reports it
+      // from right to left. Its `col` value is the physical vertical axis.
+      x: clamp((maxRow - key.row) / width, 0, 1),
+      y: clamp((key.col - minCol) / height, 0, 1),
+    },
+  ]));
+}
 
 const AE68_ROW_KEY_WIDTHS = [
   [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1],
@@ -434,9 +471,14 @@ function spatialGradientColor(scene: MusicScene, lighting: LightingState, x: num
     return hsvHex(x * 0.72 + y * 0.28 - tick * 0.006, 0.92, 1);
   }
   if (lighting.palette === 'gradient') {
-    const top = mixHex(hsvHex(randomHue(0), 0.82, 1), hsvHex(randomHue(1), 0.82, 1), x);
-    const bottom = mixHex(hsvHex(randomHue(2), 0.88, 1), hsvHex(randomHue(3), 0.88, 1), x);
-    return mixHex(top, bottom, y);
+    const originHue = randomHue(0);
+    const lowerLeftDistance = Math.hypot(x, y * 1.7) / Math.hypot(1, 1.7);
+    const spatialPhase = scene.strategy === 'wave'
+      ? lowerLeftDistance * 0.72
+      : x * 0.52 + y * 0.2;
+    const coordinateHue = originHue + spatialPhase + Math.sin(tick * 0.025 + spatialPhase * 7) * 0.025;
+    const brightness = clamp(0.82 + (1 - y) * 0.18, 0, 1);
+    return hsvHex(coordinateHue, 0.86, brightness);
   }
   const palette = paletteForDirectDrive(scene, lighting);
   const position = (x * 0.68 + y * 0.32 + tick * 0.008) * (palette.length - 1);
@@ -449,33 +491,49 @@ function buildDirectDriveFrame(
   lighting: LightingState,
   audio: Pick<AudioState, 'level' | 'bass' | 'mid' | 'treble'> & { spectrum?: number[] },
   tick: number,
+  coordinateMap?: LightingCoordinateMap | null,
 ) {
   const matrix: DirectDrivePixel[][] = [];
   const energy = clamp(audio.level, 0, 1);
   for (let row = 0; row < DIRECT_ROWS; row += 1) {
     const line: DirectDrivePixel[] = [];
     for (let col = 0; col < DIRECT_COLS; col += 1) {
-      const key = nearestAe68Coordinate(row, col);
-      const { x, y } = key;
-      const fallbackBand = x < 0.5
-        ? audio.bass + (audio.mid - audio.bass) * x * 2
-        : audio.mid + (audio.treble - audio.mid) * (x - 0.5) * 2;
-      const currentBand = audio.spectrum?.[col] ?? fallbackBand;
-      const previousBand = audio.spectrum?.[Math.max(0, col - 1)] ?? currentBand;
-      const nextBand = audio.spectrum?.[Math.min(DIRECT_COLS - 1, col + 1)] ?? currentBand;
+      const firmwareCoordinate = coordinateMap?.get(`${row}:${col}`);
+      if (coordinateMap?.size && !firmwareCoordinate) {
+        line.push(makePixel('#000000', 0));
+        continue;
+      }
+      const fallback = nearestAe68Coordinate(row, col);
+      const x = firmwareCoordinate?.x ?? fallback.x;
+      const y = firmwareCoordinate?.y ?? 1 - fallback.y;
+      const effectX = x;
+      const effectY = y;
+      const spectrumCol = clamp(Math.round(effectX * (DIRECT_COLS - 1)), 0, DIRECT_COLS - 1);
+      const fallbackBand = effectX < 0.5
+        ? audio.bass + (audio.mid - audio.bass) * effectX * 2
+        : audio.mid + (audio.treble - audio.mid) * (effectX - 0.5) * 2;
+      const currentBand = audio.spectrum?.[spectrumCol] ?? fallbackBand;
+      const previousBand = audio.spectrum?.[Math.max(0, spectrumCol - 1)] ?? currentBand;
+      const nextBand = audio.spectrum?.[Math.min(DIRECT_COLS - 1, spectrumCol + 1)] ?? currentBand;
       const columnEnergy = previousBand * 0.22 + currentBand * 0.56 + nextBand * 0.22;
       const columnHeight = clamp(columnEnergy * 1.18, 0, 1);
-      const keyHeight = 1 - y;
+      const keyHeight = effectY;
       const barGate = clamp((columnHeight - keyHeight + 0.12) / 0.14, 0, 1);
-      const centerDistance = Math.hypot((x - 0.5) * 1.25, (y - 0.5) * 0.9);
+      const centerDistance = Math.hypot((effectX - 0.5) * 1.25, (effectY - 0.5) * 0.9);
       const bassField = clamp(1.18 - centerDistance * 1.7, 0, 1) * audio.bass;
-      const midField = clamp(0.35 + Math.sin((x * 1.7 - tick * 0.018) * Math.PI * 2 + y * 2.4) * 0.32, 0, 1) * audio.mid;
+      const midField = clamp(0.35 + Math.sin((effectX * 1.7 - tick * 0.018) * Math.PI * 2 + effectY * 2.4) * 0.32, 0, 1) * audio.mid;
       const trebleSeed = seededUnit(col * 19 + row * 43 + Math.floor(tick / 2) * 7);
       const trebleField = trebleSeed > 0.7 ? audio.treble * (0.45 + trebleSeed * 0.55) : audio.treble * 0.12;
       let intensity = clamp(0.025 + energy * 0.42 + bassField * 0.48 + midField * 0.32 + trebleField * 0.55, 0, 1);
       if (scene.strategy === 'wave') {
-        const wave = Math.sin((x * 1.8 - tick * 0.018) * Math.PI * 2 + y * 3.2) * 0.5 + 0.5;
-        intensity = clamp(0.02 + bassField * 0.7 + midField * wave * 0.65 + trebleField * 0.3, 0, 1);
+        const lowerLeftDistance = Math.hypot(x, y * 1.7) / Math.hypot(1, 1.7);
+        const wave = Math.sin((lowerLeftDistance * 2.35 - tick * 0.021) * Math.PI * 2) * 0.5 + 0.5;
+        const originField = clamp(1.08 - lowerLeftDistance * 1.25, 0, 1);
+        intensity = clamp(
+          0.02 + audio.bass * originField * 0.82 + audio.mid * wave * 0.68 + trebleField * 0.28,
+          0,
+          1,
+        );
       }
       if (scene.strategy === 'bars') {
         intensity = clamp(0.16 + columnEnergy * 0.84, 0, 1);
@@ -813,6 +871,29 @@ async function createMicAudioSession(smoothing: number): Promise<AudioSession> {
   return { stream, context, analyser };
 }
 
+async function createSystemAudioSession(smoothing: number): Promise<AudioSession> {
+  if (!navigator.mediaDevices.getDisplayMedia) {
+    throw new Error('当前浏览器不支持系统音频捕获');
+  }
+  const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+  if (!stream.getAudioTracks().length) {
+    stream.getTracks().forEach((track) => track.stop());
+    throw new Error('共享内容没有音频，请重新选择并勾选“共享音频”');
+  }
+  const AudioContextCtor = window.AudioContext || (window as typeof window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioContextCtor) {
+    stream.getTracks().forEach((track) => track.stop());
+    throw new Error('当前浏览器不支持 Web Audio API');
+  }
+  const context = new AudioContextCtor();
+  const source = context.createMediaStreamSource(stream);
+  const analyser = context.createAnalyser();
+  analyser.fftSize = 1024;
+  analyser.smoothingTimeConstant = smoothing;
+  source.connect(analyser);
+  return { stream, context, analyser };
+}
+
 async function createFileAudioSession(file: File, smoothing: number): Promise<AudioSession> {
   const AudioContextCtor = window.AudioContext || (window as typeof window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   if (!AudioContextCtor) {
@@ -885,6 +966,7 @@ export function App() {
   const featureAnimationFrameRef = useRef<number | null>(null);
   const tickRef = useRef(0);
   const spectrumRef = useRef<number[]>(Array(DIRECT_COLS).fill(0));
+  const lightingCoordinateMapRef = useRef<LightingCoordinateMap | null>(null);
   const featureTickRef = useRef(0);
   const lastDirectFrameAtRef = useRef(0);
   const lastFeatureFrameAtRef = useRef(0);
@@ -961,6 +1043,13 @@ export function App() {
       flushQueuedRealtimeLighting();
     }
   }, [connectionStatus]);
+
+  useEffect(() => {
+    const styles = deviceInfo?.keyLayoutStyles;
+    if (Array.isArray(styles)) {
+      lightingCoordinateMapRef.current = buildFirmwareCoordinateMap(styles as KeyLayoutStyleItem[]);
+    }
+  }, [deviceInfo]);
 
   useEffect(() => {
     void refreshAuthorizedDevices();
@@ -1050,7 +1139,18 @@ export function App() {
       });
       setKeyboardMode((mode as Record<string, unknown> | null) ?? null);
       setConnectionStatus('connected');
-      setStatusNote(`已授权并连接 ${deviceId}。`);
+      setStatusNote(`已授权并连接 ${deviceId}，正在读取固件键位矩阵...`);
+      try {
+        const keyLayoutStyles = await client.getKeyLayoutStyles(DIRECT_ROWS);
+        const coordinateMap = buildFirmwareCoordinateMap(keyLayoutStyles);
+        lightingCoordinateMapRef.current = coordinateMap;
+        setDeviceInfo((current) => ({ ...(current ?? {}), keyLayoutStyles }));
+        setStatusNote(`已连接 ${deviceId}，固件矩阵识别到 ${coordinateMap.size} 个灯位。`);
+      } catch (layoutError) {
+        lightingCoordinateMapRef.current = null;
+        const message = layoutError instanceof Error ? layoutError.message : '未知错误';
+        setStatusNote(`已连接 ${deviceId}，但固件矩阵读取失败，将使用兼容布局：${message}`);
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : '连接失败';
       setConnectionStatus('error');
@@ -1166,6 +1266,7 @@ export function App() {
         latestLightingRef.current,
         { level: 0.24, bass: 0.22, mid: 0.18, treble: 0.14 },
         0,
+        lightingCoordinateMapRef.current,
       );
       await client.setLightingDirectDrive('Keyboard', activationFrame, { rows: DIRECT_ROWS, cols: DIRECT_COLS });
     } finally {
@@ -1497,6 +1598,25 @@ export function App() {
     setLighting((prev) => ({ ...prev, [key]: value }));
   }
 
+  function selectMusicPalette(palette: LightingState['palette']) {
+    const next = { ...latestLightingRef.current, palette };
+    latestLightingRef.current = next;
+    setLighting(next);
+    setStatusNote(`已切换 ${selectedScene.name} 颜色：${{
+      single: '单色',
+      gradient: '渐变随机色',
+      colorful: '彩虹色',
+      builtin: '内置彩虹色',
+    }[palette]}。`);
+  }
+
+  function selectMusicColor(color: string) {
+    const next = { ...latestLightingRef.current, color, palette: 'single' as const };
+    latestLightingRef.current = next;
+    setLighting(next);
+    setStatusNote(`已切换 ${selectedScene.name} 主色：${color}。`);
+  }
+
   function stopAudioSession() {
     audioTimerWorkerRef.current?.terminate();
     audioTimerWorkerRef.current = null;
@@ -1576,6 +1696,7 @@ export function App() {
         currentLighting,
         { level, bass, mid, treble, spectrum: spectrumRef.current },
         tickRef.current,
+        lightingCoordinateMapRef.current,
       ));
     };
     const workerSource = `let timer; onmessage = () => { clearInterval(timer); timer = setInterval(() => postMessage('tick'), 50); };`;
@@ -1605,6 +1726,33 @@ export function App() {
       session?.stream?.getTracks().forEach((track) => track.stop());
       session?.context.close().catch(() => undefined);
       const message = error instanceof Error ? error.message : '麦克风初始化失败';
+      setAudio((prev) => ({ ...prev, active: false, lastError: message }));
+      setStatusNote(message);
+    }
+  }
+
+  async function startSystemRhythm() {
+    let session: AudioSession | null = null;
+    try {
+      stopAudioSession();
+      setAudio((prev) => ({ ...prev, source: 'system', lastError: null }));
+      session = await createSystemAudioSession(audio.smoothing);
+      await clearKeyboardBeforeMusic();
+      audioRef.current = session;
+      for (const track of session.stream?.getTracks() ?? []) {
+        track.addEventListener('ended', () => {
+          if (audioRef.current === session) {
+            stopAudioSession();
+            setStatusNote('系统音频共享已停止。');
+          }
+        }, { once: true });
+      }
+      startAudioLoop(session);
+      setStatusNote(`已捕获系统播放音频并开启律动：${selectedScene.name}。`);
+    } catch (error) {
+      session?.stream?.getTracks().forEach((track) => track.stop());
+      session?.context.close().catch(() => undefined);
+      const message = error instanceof Error ? error.message : '系统音频捕获失败';
       setAudio((prev) => ({ ...prev, active: false, lastError: message }));
       setStatusNote(message);
     }
@@ -1643,6 +1791,10 @@ export function App() {
       } else {
         fileInputRef.current?.click();
       }
+      return;
+    }
+    if (audio.source === 'system') {
+      await startSystemRhythm();
       return;
     }
     await startMicRhythm();
@@ -1719,24 +1871,32 @@ export function App() {
               <button className={audio.source === 'mic' ? 'source active' : 'source'} onClick={() => setAudio((prev) => ({ ...prev, source: 'mic' }))} type="button">
                 麦克风
               </button>
+              <button className={audio.source === 'system' ? 'source active' : 'source'} onClick={() => setAudio((prev) => ({ ...prev, source: 'system' }))} type="button">
+                系统音频
+              </button>
               <button className={audio.source === 'file' ? 'source active' : 'source'} onClick={() => setAudio((prev) => ({ ...prev, source: 'file' }))} type="button">
                 本地音频
               </button>
             </div>
             <button className="apply-scene" onClick={() => void togglePlayback()} type="button">
               <span>◉</span>
-              {audio.active ? '停止律动' : audio.source === 'file' ? '选择音乐并应用' : `应用 ${selectedScene.name}`}
+              {audio.active ? '停止律动' : audio.source === 'file' ? '选择音乐并应用' : audio.source === 'system' ? '共享系统音频并应用' : `应用 ${selectedScene.name}`}
             </button>
           </div>
         </div>
         <div className="color-section">
           <h2>颜色选择</h2>
           <div className="palette-grid">
-            <PaletteCard active={lighting.palette === 'single'} label="单色" sample="single" colors={[lighting.color]} onClick={() => updateLighting('palette', 'single')} />
-            <PaletteCard active={lighting.palette === 'gradient'} label="渐变随机色" note="键盘坐标" sample="gradient" colors={['#ffcc00', '#00e676', '#0a84ff']} onClick={() => updateLighting('palette', 'gradient')} />
-            <PaletteCard active={lighting.palette === 'colorful'} label="彩虹色" sample="colorful" colors={selectedScene.palette.slice(0, 3)} onClick={() => updateLighting('palette', 'colorful')} />
-            <PaletteCard active={lighting.palette === 'builtin'} label="内置彩虹色" note="不可调" sample="rainbow" colors={['#ff3b30', '#34c759', '#0a84ff']} onClick={() => updateLighting('palette', 'builtin')} />
+            <PaletteCard active={lighting.palette === 'single'} label="单色" sample="single" colors={[lighting.color]} onClick={() => selectMusicPalette('single')} />
+            <PaletteCard active={lighting.palette === 'gradient'} label="渐变随机色" note="键盘坐标" sample="gradient" colors={['#ffcc00', '#00e676', '#0a84ff']} onClick={() => selectMusicPalette('gradient')} />
+            <PaletteCard active={lighting.palette === 'colorful'} label="彩虹色" sample="colorful" colors={selectedScene.palette.slice(0, 3)} onClick={() => selectMusicPalette('colorful')} />
+            <PaletteCard active={lighting.palette === 'builtin'} label="内置彩虹色" note="不可调" sample="rainbow" colors={['#ff3b30', '#34c759', '#0a84ff']} onClick={() => selectMusicPalette('builtin')} />
           </div>
+          <label className="music-color-picker">
+            <span>主色</span>
+            <input type="color" value={lighting.color} onChange={(event) => selectMusicColor(event.target.value)} />
+            <code>{lighting.color.toUpperCase()}</code>
+          </label>
         </div>
         <div className="audio-controls">
           <Slider label="灵敏度" value={Math.round(audio.gain * 100)} min={50} max={250} onChange={(value) => setAudio((prev) => ({ ...prev, gain: value / 100 }))} />
@@ -1980,6 +2140,8 @@ export function App() {
     ? activeBuiltInEffect.name
     : audio.source === 'file'
       ? audio.fileName || '--'
+      : audio.source === 'system' && audio.active
+        ? `系统音频 · ${selectedScene.name}`
       : audio.active
         ? selectedScene.name
         : '--';
@@ -2067,7 +2229,10 @@ export function App() {
             setAudio((prev) => ({ ...prev, source: 'file' }));
             fileInputRef.current?.click();
           }}>☷</button>
-          <button type="button" onClick={() => setAudio((prev) => ({ ...prev, source: prev.source === 'mic' ? 'file' : 'mic' }))}>{audio.source === 'mic' ? 'Mic' : 'File'}</button>
+          <button type="button" onClick={() => setAudio((prev) => ({
+            ...prev,
+            source: prev.source === 'mic' ? 'system' : prev.source === 'system' ? 'file' : 'mic',
+          }))}>{audio.source === 'mic' ? 'Mic' : audio.source === 'system' ? 'System' : 'File'}</button>
         </div>
       </footer>
     </main>
@@ -2076,7 +2241,7 @@ export function App() {
 
 function PaletteCard({ active, label, note, sample, colors, onClick }: { active: boolean; label: string; note?: string; sample: string; colors: string[]; onClick: () => void }) {
   return (
-    <button className={active ? 'palette-card active' : 'palette-card'} onClick={onClick} type="button">
+    <button aria-pressed={active} className={active ? 'palette-card active' : 'palette-card'} onClick={onClick} type="button">
       <div className={`palette-sample ${sample}`} />
       <strong>{label} {note ? <span>({note})</span> : null}</strong>
       <div className="swatches">
